@@ -20,3 +20,5 @@ dotenv = {version= "0.15.0"}
 futures = {version="0.3.28"}
 chrono = {version="0.4.24", features = ["unstable-locales"] }
 async-channel={version = "1.8"}
+backoff = { version = "0.4.0", default-features = false, features = ["tokio"] }
+thiserror = "1.0.50"

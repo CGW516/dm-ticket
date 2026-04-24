@@ -13,13 +13,29 @@ use crate::{
         DmRes,
     },
 };
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Local};
 use log::{debug, error, info, warn};
 use serde_json::json;
+use thiserror::Error;
 use tokio::signal;
 
 const SUCCESS_FLAG: &str = "SUCCESS::调用成功";
+
+#[derive(Error, Debug)]
+pub enum RuntimeError {
+    #[error("场次索引 {0} 超出范围，该项目只有 {1} 个场次")]
+    SessionIndexOutOfRange(usize, usize),
+    
+    #[error("票档索引 {0} 超出范围，该场次只有 {1} 个票档")]
+    GradeIndexOutOfRange(usize, usize),
+    
+    #[error("API调用失败: {0}")]
+    ApiCallFailed(String),
+    
+    #[error("初始化失败: {0}")]
+    InitializationFailed(String),
+}
 
 pub struct DmTicket {
     pub client: DmClient,
@@ -244,42 +260,65 @@ impl DmTicket {
 
     pub async fn run(&self) -> Result<()> {
         let ticket_id = self.account.ticket.id.clone();
-        let perfomr_idx = self.account.ticket.sessions - 1; // 场次索引
-        let sku_idx = self.account.ticket.grade - 1; // 票档索引
+        let session_idx = self.account.ticket.sessions - 1; // 场次索引（从1开始转成从0开始）
+        let grade_idx = self.account.ticket.grade - 1; // 票档索引（从1开始转成从0开始）
 
-        info!("正在获取演唱会信息...");
-        let ticket_info = self.get_ticket_info(ticket_id.clone()).await?;
+        info!("[{}] 正在获取演唱会信息...", self.account.remark);
+        let ticket_info = self.get_ticket_info(ticket_id.clone()).await
+            .with_context(|| format!("[{}] 获取演唱会信息失败", self.account.remark))?;
 
         let ticket_name = ticket_info
             .detail_view_component_map
             .item
             .static_data
             .item_base
-            .item_name;
+            .item_name
+            .clone();
 
-        let perform_id = ticket_info
+        let perform_bases = &ticket_info
             .detail_view_component_map
             .item
             .item
-            .perform_bases[perfomr_idx]
+            .perform_bases;
+        
+        let total_sessions = perform_bases.len();
+        info!("[{}] 该项目共有 {} 个场次", self.account.remark, total_sessions);
+        
+        if session_idx >= total_sessions {
+            return Err(anyhow!(RuntimeError::SessionIndexOutOfRange(
+                self.account.ticket.sessions,
+                total_sessions
+            )));
+        }
+
+        let perform_id = perform_bases[session_idx]
             .performs[0]
             .perform_id
             .clone();
 
-        let perform_name = ticket_info
-            .detail_view_component_map
-            .item
-            .item
-            .perform_bases[perfomr_idx]
+        let perform_name = perform_bases[session_idx]
             .performs[0]
             .perform_name
             .clone();
 
-        info!("正在获取场次/票档信息...");
-        let perform_info = self.get_perform_info(ticket_id, perform_id).await?;
-        let sku_id = perform_info.perform.sku_list[sku_idx].sku_id.clone();
-        let sku_name = perform_info.perform.sku_list[sku_idx].price_name.clone();
-        let item_id = perform_info.perform.sku_list[sku_idx].item_id.clone();
+        info!("[{}] 正在获取场次/票档信息...", self.account.remark);
+        let perform_info = self.get_perform_info(ticket_id.clone(), perform_id.clone()).await
+            .with_context(|| format!("[{}] 获取场次/票档信息失败", self.account.remark))?;
+        
+        let sku_list = &perform_info.perform.sku_list;
+        let total_grades = sku_list.len();
+        info!("[{}] 该场次共有 {} 个票档", self.account.remark, total_grades);
+        
+        if grade_idx >= total_grades {
+            return Err(anyhow!(RuntimeError::GradeIndexOutOfRange(
+                self.account.ticket.grade,
+                total_grades
+            )));
+        }
+
+        let sku_id = sku_list[grade_idx].sku_id.clone();
+        let sku_name = sku_list[grade_idx].price_name.clone();
+        let item_id = sku_list[grade_idx].item_id.clone();
 
         let start_time_str = ticket_info
             .detail_view_component_map
