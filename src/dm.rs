@@ -260,8 +260,12 @@ impl DmTicket {
 
     pub async fn run(&self) -> Result<()> {
         let ticket_id = self.account.ticket.id.clone();
-        let session_idx = self.account.ticket.sessions - 1; // 场次索引（从1开始转成从0开始）
-        let grade_idx = self.account.ticket.grade - 1; // 票档索引（从1开始转成从0开始）
+        let grade_idx = self.account.ticket.grade - 1;
+        let session_priorities = &self.account.ticket.sessions;
+
+        if session_priorities.is_empty() {
+            return Err(anyhow!("[{}] 场次优先级列表为空，请检查配置", self.account.remark));
+        }
 
         info!("[{}] 正在获取演唱会信息...", self.account.remark);
         let ticket_info = self.get_ticket_info(ticket_id.clone()).await
@@ -283,42 +287,7 @@ impl DmTicket {
         
         let total_sessions = perform_bases.len();
         info!("[{}] 该项目共有 {} 个场次", self.account.remark, total_sessions);
-        
-        if session_idx >= total_sessions {
-            return Err(anyhow!(RuntimeError::SessionIndexOutOfRange(
-                self.account.ticket.sessions,
-                total_sessions
-            )));
-        }
-
-        let perform_id = perform_bases[session_idx]
-            .performs[0]
-            .perform_id
-            .clone();
-
-        let perform_name = perform_bases[session_idx]
-            .performs[0]
-            .perform_name
-            .clone();
-
-        info!("[{}] 正在获取场次/票档信息...", self.account.remark);
-        let perform_info = self.get_perform_info(ticket_id.clone(), perform_id.clone()).await
-            .with_context(|| format!("[{}] 获取场次/票档信息失败", self.account.remark))?;
-        
-        let sku_list = &perform_info.perform.sku_list;
-        let total_grades = sku_list.len();
-        info!("[{}] 该场次共有 {} 个票档", self.account.remark, total_grades);
-        
-        if grade_idx >= total_grades {
-            return Err(anyhow!(RuntimeError::GradeIndexOutOfRange(
-                self.account.ticket.grade,
-                total_grades
-            )));
-        }
-
-        let sku_id = sku_list[grade_idx].sku_id.clone();
-        let sku_name = sku_list[grade_idx].price_name.clone();
-        let item_id = sku_list[grade_idx].item_id.clone();
+        info!("[{}] 配置的场次优先级: {:?}", self.account.remark, session_priorities);
 
         let start_time_str = ticket_info
             .detail_view_component_map
@@ -333,8 +302,8 @@ impl DmTicket {
             .parse::<i64>()?;
 
         println!(
-            "\r\n\t账号备注:{}\n\t门票名称:{}\n\t场次名称:{}\n\t票档名称:{}\n\t开抢时间:{}\n",
-            self.account.remark, ticket_name, perform_name, sku_name, start_time_str
+            "\r\n\t账号备注:{}\n\t门票名称:{}\n\t开抢时间:{}\n\t场次优先级: {:?}\n",
+            self.account.remark, ticket_name, start_time_str, session_priorities
         );
 
         let (s, r) = async_channel::unbounded::<bool>();
@@ -360,18 +329,80 @@ impl DmTicket {
                         print!("\r\t开抢倒计时:{}小时:{}分钟:{:.3}秒\t", hours, minutes, seconds);
                         let _ =io::stdout().flush();
                     }
-
-                    // info!("剩余时间毫秒:{}", time_left_millis);
                 }
 
                 _ = r.recv() => {
-                    for _ in 0..2 {
-                        if let Ok(res) = self.buy(&item_id, &sku_id).await {
-                            if res {// 抢购成功, 退出
-                                return Ok(());
+                    info!("[{}] 开始按优先级依次尝试各场次...", self.account.remark);
+                    
+                    for (priority_idx, &session_config) in session_priorities.iter().enumerate() {
+                        let session_idx = session_config - 1;
+                        
+                        if session_idx >= total_sessions {
+                            warn!("[{}] 场次序号 {} 超出范围（共{}个场次），跳过该场次", 
+                                self.account.remark, session_config, total_sessions);
+                            continue;
+                        }
+
+                        let perform_id = perform_bases[session_idx]
+                            .performs[0]
+                            .perform_id
+                            .clone();
+
+                        let perform_name = perform_bases[session_idx]
+                            .performs[0]
+                            .perform_name
+                            .clone();
+
+                        if priority_idx == 0 {
+                            info!("[{}] 正在尝试第1优先级场次: {} (场次序号: {})", 
+                                self.account.remark, perform_name, session_config);
+                        } else {
+                            info!("[{}] 切换到第{}优先级场次: {} (场次序号: {})", 
+                                self.account.remark, priority_idx + 1, perform_name, session_config);
+                        }
+
+                        info!("[{}] 正在获取场次/票档信息...", self.account.remark);
+                        let perform_info = match self.get_perform_info(ticket_id.clone(), perform_id.clone()).await {
+                            Ok(info) => info,
+                            Err(e) => {
+                                warn!("[{}] 获取场次信息失败: {}, 尝试下一个场次", self.account.remark, e);
+                                continue;
+                            }
+                        };
+                        
+                        let sku_list = &perform_info.perform.sku_list;
+                        let total_grades = sku_list.len();
+                        info!("[{}] 该场次共有 {} 个票档", self.account.remark, total_grades);
+                        
+                        if grade_idx >= total_grades {
+                            warn!("[{}] 票档序号 {} 超出范围（该场次共{}个票档），尝试下一个场次", 
+                                self.account.remark, self.account.ticket.grade, total_grades);
+                            continue;
+                        }
+
+                        let sku_id = sku_list[grade_idx].sku_id.clone();
+                        let sku_name = sku_list[grade_idx].price_name.clone();
+                        let item_id = sku_list[grade_idx].item_id.clone();
+
+                        info!("[{}] 当前票档: {} (票档序号: {})", 
+                            self.account.remark, sku_name, self.account.ticket.grade);
+
+                        for attempt in 0..2 {
+                            info!("[{}] 第{}次尝试抢购...", self.account.remark, attempt + 1);
+                            if let Ok(res) = self.buy(&item_id, &sku_id).await {
+                                if res {
+                                    info!("[{}] 抢购成功！场次: {}, 票档: {}", 
+                                        self.account.remark, perform_name, sku_name);
+                                    return Ok(());
+                                }
                             }
                         }
+
+                        warn!("[{}] 当前场次 {} 抢购失败，准备切换到下一个场次...", 
+                            self.account.remark, perform_name);
                     }
+                    
+                    error!("[{}] 所有配置的场次都已尝试完毕，均未成功", self.account.remark);
                     return Ok(());
                 }
             }

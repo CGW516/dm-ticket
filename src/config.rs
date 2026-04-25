@@ -28,7 +28,8 @@ pub enum ConfigError {
 pub struct Ticket {
     pub id: String,
     pub num: usize,
-    pub sessions: usize,
+    #[serde(default)]
+    pub sessions: Vec<usize>,
     pub grade: usize,
 }
 
@@ -40,8 +41,13 @@ impl Ticket {
         if self.num == 0 || self.num > 10 {
             return Err(ConfigError::InvalidTicketCount(self.num));
         }
-        if self.sessions == 0 {
-            return Err(ConfigError::InvalidSessionIndex(self.sessions));
+        if self.sessions.is_empty() {
+            return Err(ConfigError::InvalidSessionIndex(0));
+        }
+        for &session in &self.sessions {
+            if session == 0 {
+                return Err(ConfigError::InvalidSessionIndex(session));
+            }
         }
         if self.grade == 0 {
             return Err(ConfigError::InvalidGradeIndex(self.grade));
