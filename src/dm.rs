@@ -22,6 +22,46 @@ use tokio::signal;
 
 const SUCCESS_FLAG: &str = "SUCCESS::调用成功";
 
+const SOLD_OUT_PATTERNS: &[&str] = &[
+    "库存不足",
+    "暂无库存",
+    "票已售罄",
+    "无票",
+    "缺货",
+    "暂时缺货",
+    "库存为空",
+    "无法购买",
+    "该场次暂无",
+    "本档期无票",
+    "不满足购买条件",
+];
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BuyAttemptResult {
+    Success,
+    SoldOut,
+    TemporaryError,
+}
+
+fn is_sold_out_error(ret: &[String]) -> bool {
+    for msg in ret {
+        for pattern in SOLD_OUT_PATTERNS {
+            if msg.contains(pattern) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn classify_error(ret: &[String]) -> BuyAttemptResult {
+    if is_sold_out_error(ret) {
+        BuyAttemptResult::SoldOut
+    } else {
+        BuyAttemptResult::TemporaryError
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum RuntimeError {
     #[error("场次索引 {0} 超出范围，该项目只有 {1} 个场次")]
@@ -35,7 +75,26 @@ pub enum RuntimeError {
     
     #[error("初始化失败: {0}")]
     InitializationFailed(String),
+    
+    #[error("生成订单失败: {0:?}")]
+    BuildOrderFailed(Vec<String>),
+    
+    #[error("提交订单失败: {0:?}")]
+    SubmitOrderFailed(Vec<String>),
 }
+
+#[derive(Debug, Clone)]
+pub struct BuildOrderError {
+    pub ret: Vec<String>,
+}
+
+impl std::fmt::Display for BuildOrderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.ret)
+    }
+}
+
+impl std::error::Error for BuildOrderError {}
 
 pub struct DmTicket {
     pub client: DmClient,
@@ -83,8 +142,11 @@ impl DmTicket {
         }
     }
 
-    // 生成订单
-    pub async fn build_order(&self, item_id: &String, sku_id: &String) -> Result<OrderInfo> {
+    pub async fn build_order_with_ret(
+        &self,
+        item_id: &String,
+        sku_id: &String,
+    ) -> Result<(OrderInfo, Vec<String>)> {
         let start = Instant::now();
 
         let url = "https://mtop.damai.cn/h5/mtop.trade.order.build.h5/4.0/?";
@@ -100,10 +162,17 @@ impl DmTicket {
         match res.ret.contains(&SUCCESS_FLAG.to_string()) {
             true => {
                 let order_info: OrderInfo = serde_json::from_value(res.data)?;
-                Ok(order_info)
+                Ok((order_info, res.ret))
             }
-            false => Err(anyhow!("{:?}", res.ret)),
+            false => Err(BuildOrderError { ret: res.ret }.into()),
         }
+    }
+
+    // 生成订单（保留原有API兼容性）
+    pub async fn build_order(&self, item_id: &String, sku_id: &String) -> Result<OrderInfo> {
+        self.build_order_with_ret(item_id, sku_id)
+            .await
+            .map(|(order_info, _)| order_info)
     }
 
     // 提交订单
@@ -249,6 +318,82 @@ impl DmTicket {
         }
     }
 
+    async fn try_buy_single_attempt(
+        &self,
+        item_id: &String,
+        sku_id: &String,
+    ) -> BuyAttemptResult {
+        let start = Instant::now();
+
+        let order_info = match self.build_order_with_ret(item_id, sku_id).await {
+            Ok((data, _)) => {
+                debug!("成功生成订单...");
+                data
+            }
+            Err(e) => {
+                if let Some(build_err) = e.downcast_ref::<BuildOrderError>() {
+                    return classify_error(&build_err.ret);
+                }
+                return BuyAttemptResult::TemporaryError;
+            }
+        };
+
+        let res = match self.submit_order(order_info).await {
+            Ok(r) => r,
+            Err(_) => return BuyAttemptResult::TemporaryError,
+        };
+
+        match res.ret.contains(&SUCCESS_FLAG.to_string()) {
+            true => {
+                info!(
+                    "提交订单成功, 请尽快前往手机APP付款,  此次抢购花费时间:{:?}",
+                    start.elapsed()
+                );
+                BuyAttemptResult::Success
+            }
+            false => {
+                debug!(
+                    "提交订单失败, 原因:{}, 此次抢购花费时间:{:?}",
+                    res.ret[0],
+                    start.elapsed()
+                );
+                classify_error(&res.ret)
+            }
+        }
+    }
+
+    pub async fn try_buy_session(
+        &self,
+        item_id: &String,
+        sku_id: &String,
+        sku_name: &str,
+        max_attempts: usize,
+    ) -> BuyAttemptResult {
+        for attempt in 0..max_attempts {
+            info!("[{}] 第{}次尝试抢购...", self.account.remark, attempt + 1);
+            
+            let result = self.try_buy_single_attempt(item_id, sku_id).await;
+            
+            match result {
+                BuyAttemptResult::Success => {
+                    return BuyAttemptResult::Success;
+                }
+                BuyAttemptResult::SoldOut => {
+                    info!("[{}] 检测到票档 {} 已售罄", self.account.remark, sku_name);
+                    return BuyAttemptResult::SoldOut;
+                }
+                BuyAttemptResult::TemporaryError => {
+                    if attempt < max_attempts - 1 {
+                        debug!("[{}] 第{}次尝试失败，准备重试...", self.account.remark, attempt + 1);
+                    }
+                }
+            }
+        }
+        
+        info!("[{}] 本场次内 {} 次尝试均失败", self.account.remark, max_attempts);
+        BuyAttemptResult::TemporaryError
+    }
+
     pub fn ms_to_hms(&self, ms: i64) -> (u64, u64, f64) {
         let sec = ms as f64 / 1000.0;
         let hour = (sec / 3600.0) as u64;
@@ -261,7 +406,7 @@ impl DmTicket {
     pub async fn run(&self) -> Result<()> {
         let ticket_id = self.account.ticket.id.clone();
         let grade_idx = self.account.ticket.grade - 1;
-        let session_priorities = &self.account.ticket.sessions;
+        let session_priorities = self.account.ticket.get_sessions();
 
         if session_priorities.is_empty() {
             return Err(anyhow!("[{}] 场次优先级列表为空，请检查配置", self.account.remark));
@@ -354,11 +499,15 @@ impl DmTicket {
                             .clone();
 
                         if priority_idx == 0 {
+                            info!("[{}] ========================================", self.account.remark);
                             info!("[{}] 正在尝试第1优先级场次: {} (场次序号: {})", 
                                 self.account.remark, perform_name, session_config);
+                            info!("[{}] ========================================", self.account.remark);
                         } else {
+                            info!("[{}] ========================================", self.account.remark);
                             info!("[{}] 切换到第{}优先级场次: {} (场次序号: {})", 
                                 self.account.remark, priority_idx + 1, perform_name, session_config);
+                            info!("[{}] ========================================", self.account.remark);
                         }
 
                         info!("[{}] 正在获取场次/票档信息...", self.account.remark);
@@ -387,19 +536,25 @@ impl DmTicket {
                         info!("[{}] 当前票档: {} (票档序号: {})", 
                             self.account.remark, sku_name, self.account.ticket.grade);
 
-                        for attempt in 0..2 {
-                            info!("[{}] 第{}次尝试抢购...", self.account.remark, attempt + 1);
-                            if let Ok(res) = self.buy(&item_id, &sku_id).await {
-                                if res {
-                                    info!("[{}] 抢购成功！场次: {}, 票档: {}", 
-                                        self.account.remark, perform_name, sku_name);
-                                    return Ok(());
-                                }
+                        let buy_result = self.try_buy_session(&item_id, &sku_id, &sku_name, 2).await;
+
+                        match buy_result {
+                            BuyAttemptResult::Success => {
+                                info!("[{}] 抢购成功！场次: {}, 票档: {}", 
+                                    self.account.remark, perform_name, sku_name);
+                                return Ok(());
+                            }
+                            BuyAttemptResult::SoldOut => {
+                                warn!("[{}] 场次 {} 票档 {} 已售罄，准备切换到下一个场次...", 
+                                    self.account.remark, perform_name, sku_name);
+                                continue;
+                            }
+                            BuyAttemptResult::TemporaryError => {
+                                warn!("[{}] 场次 {} 抢购遇到临时错误（非售罄），继续尝试下一个场次...", 
+                                    self.account.remark, perform_name);
+                                continue;
                             }
                         }
-
-                        warn!("[{}] 当前场次 {} 抢购失败，准备切换到下一个场次...", 
-                            self.account.remark, perform_name);
                     }
                     
                     error!("[{}] 所有配置的场次都已尝试完毕，均未成功", self.account.remark);

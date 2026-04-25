@@ -25,11 +25,33 @@ pub enum ConfigError {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(untagged)]
+pub enum SessionsConfig {
+    Single(usize),
+    Multiple(Vec<usize>),
+}
+
+impl SessionsConfig {
+    pub fn into_vec(self) -> Vec<usize> {
+        match self {
+            SessionsConfig::Single(s) => vec![s],
+            SessionsConfig::Multiple(v) => v,
+        }
+    }
+}
+
+impl Default for SessionsConfig {
+    fn default() -> Self {
+        SessionsConfig::Multiple(Vec::new())
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Ticket {
     pub id: String,
     pub num: usize,
     #[serde(default)]
-    pub sessions: Vec<usize>,
+    pub sessions: SessionsConfig,
     pub grade: usize,
 }
 
@@ -41,10 +63,14 @@ impl Ticket {
         if self.num == 0 || self.num > 10 {
             return Err(ConfigError::InvalidTicketCount(self.num));
         }
-        if self.sessions.is_empty() {
+        let sessions = match &self.sessions {
+            SessionsConfig::Single(s) => vec![*s],
+            SessionsConfig::Multiple(v) => v.clone(),
+        };
+        if sessions.is_empty() {
             return Err(ConfigError::InvalidSessionIndex(0));
         }
-        for &session in &self.sessions {
+        for &session in &sessions {
             if session == 0 {
                 return Err(ConfigError::InvalidSessionIndex(session));
             }
@@ -53,6 +79,13 @@ impl Ticket {
             return Err(ConfigError::InvalidGradeIndex(self.grade));
         }
         Ok(())
+    }
+
+    pub fn get_sessions(&self) -> Vec<usize> {
+        match &self.sessions {
+            SessionsConfig::Single(s) => vec![*s],
+            SessionsConfig::Multiple(v) => v.clone(),
+        }
     }
 }
 
@@ -109,24 +142,18 @@ fn load_config<T>(path: &str) -> Option<T>
 where
     T: DeserializeOwned,
 {
-    // 1.通过std::fs读取配置文件内容
-    // 2.通过serde_yaml解析读取到的yaml配置转换成json对象
     match serde_yaml::from_str::<RootSchema>(
         &std::fs::read_to_string(path).unwrap_or_else(|_| panic!("failure read file {}", path)),
     ) {
         Ok(root_schema) => {
-            // 通过serde_json把json对象转换指定的model
             let data =
                 serde_json::to_string_pretty(&root_schema).expect("failure to parse RootSchema");
             let config = serde_json::from_str::<T>(&data)
                 .unwrap_or_else(|_| panic!("failure to format json str {}", &data));
-            // 返回格式化结果
             Some(config)
         }
         Err(err) => {
-            // 记录日志
             error!("{}", err);
-            // 返回None
             None
         }
     }
